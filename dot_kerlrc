@@ -1,0 +1,6 @@
+# kerl sources this file before it configures an Erlang build (mise builds
+# Erlang with kerl). An exported CFLAGS replaces configure's default -O2 -g,
+# and Erlang's configure stops when CFLAGS holds no -O flag. Setting the flags
+# here keeps Erlang builds independent of whatever the shell exports.
+CFLAGS="-O2 -g"
+CXXFLAGS="-O2 -g"
