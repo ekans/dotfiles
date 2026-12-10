@@ -5,16 +5,12 @@
 // Every pick runs a command once the menu has given the keyboard back, and
 // this is the only way to a plugin: none has a niri bind of its own.
 
+// Sets the power profile, as the bar's PowerProfile does (powerprofile.mjs).
+import { setProfile as powerProfile } from "./powerprofile.mjs";
+
 // `qs -c <config> ipc call <target> <function> <args…>`
 function qs(config, target, fn) {
     return ["qs", "-c", config, "ipc", "call", target, fn].concat(Array.prototype.slice.call(arguments, 3));
-}
-
-// Sets the power profile through the power-profiles D-Bus API, which TuneD's
-// tuned-ppd serves; powerprofilesctl is not installed.
-function powerProfile(profile) {
-    return ["busctl", "set-property", "org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles",
-        "org.freedesktop.UPower.PowerProfiles", "ActiveProfile", "s", profile];
 }
 
 export const MENU = [

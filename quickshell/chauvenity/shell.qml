@@ -33,6 +33,7 @@ import Quickshell.Widgets
 import Quickshell.Services.Pipewire
 import "calendar.mjs" as Cal
 import "appearance.mjs" as Scheme
+import "powerprofile.mjs" as Power
 import "claude-pace.mjs" as Pace
 import "hints.mjs" as Hints
 import "window-title.mjs" as WindowTitle
@@ -514,6 +515,68 @@ ShellRoot {
         id: writeScheme
     }
 
+    // --- power profile ------------------------------------------------------
+    // power-saver, balanced or performance, on the power-profiles D-Bus API
+    // of the system bus, which TuneD's tuned-ppd serves (powerprofile.mjs).
+    // The leaf, balance or bolt in the bar shows it and a click goes to the
+    // next, as does:
+    //
+    //     qs -c chauvenity ipc call powerprofile cycle
+    //
+    // The leader menu's `e` page sets one by name.
+
+    // The profile, as the service last said; "" until it has answered.
+    property string powerProfile: ""
+
+    // Asks for the next profile. The bar shows it once the service says it
+    // took it, so a refusal leaves the icon right.
+    function cyclePowerProfile(): string {
+        if (root.powerProfile === "")
+            return "";
+        const next = Power.nextProfile(root.powerProfile);
+        writePowerProfile.exec(Power.setProfile(next));
+        return next;
+    }
+
+    IpcHandler {
+        target: "powerprofile"
+
+        // Answers with the profile it asked for, or "" before the service has
+        // answered, when it changes nothing.
+        function cycle(): string {
+            return root.cyclePowerProfile();
+        }
+    }
+
+    // The profile now, then every change to it, from the leader menu, busctl
+    // or anything else. `busctl monitor` needs root on the system bus;
+    // `gdbus monitor` only listens to the service's signals.
+    Process {
+        id: watchPowerProfile
+        running: true
+        command: ["sh", "-c", "busctl get-property org.freedesktop.UPower.PowerProfiles"
+            + " /org/freedesktop/UPower/PowerProfiles org.freedesktop.UPower.PowerProfiles ActiveProfile"
+            + " && exec gdbus monitor --system --dest org.freedesktop.UPower.PowerProfiles"
+            + " --object-path /org/freedesktop/UPower/PowerProfiles"]
+        stdout: SplitParser {
+            onRead: line => root.powerProfile = Power.readProfile(line) ?? root.powerProfile
+        }
+        onRunningChanged: {
+            if (!watchPowerProfile.running)
+                restartWatchPowerProfile.restart();
+        }
+    }
+
+    Timer {
+        id: restartWatchPowerProfile
+        interval: 5000
+        onTriggered: watchPowerProfile.running = true
+    }
+
+    Process {
+        id: writePowerProfile
+    }
+
     // --- notifications ------------------------------------------------------
     // This shell is the notification server. They show one at a time in an
     // island out of the middle of the bar (NotificationIsland), on the
@@ -861,7 +924,8 @@ ShellRoot {
             }
 
             // Right: Claude Code usage, walkpad, tray, network, volume,
-            // battery, caffeine, light/dark, notifications, clock.
+            // battery, caffeine, light/dark, power profile, notifications,
+            // clock.
             Row {
                 id: rightItems
                 anchors.right: parent.right
@@ -925,6 +989,13 @@ ShellRoot {
                     theme: root
                     mode: root.appearance
                     onFlipped: root.flipAppearance()
+                }
+
+                PowerProfile {
+                    anchors.verticalCenter: parent.verticalCenter
+                    theme: root
+                    profile: root.powerProfile
+                    onCycled: root.cyclePowerProfile()
                 }
 
                 Notifications {
