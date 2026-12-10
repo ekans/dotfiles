@@ -10,6 +10,13 @@ function qs(config, target, fn) {
     return ["qs", "-c", config, "ipc", "call", target, fn].concat(Array.prototype.slice.call(arguments, 3));
 }
 
+// Sets the power profile through the power-profiles D-Bus API, which TuneD's
+// tuned-ppd serves; powerprofilesctl is not installed.
+function powerProfile(profile) {
+    return ["busctl", "set-property", "org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles",
+        "org.freedesktop.UPower.PowerProfiles", "ActiveProfile", "s", profile];
+}
+
 export const MENU = [
     { key: "b", name: "bb", args: qs("bb-new", "bbnew", "choices"), children: [
         // "" leaves a setting as bb-new has it; a project "?" opens its list.
@@ -39,6 +46,11 @@ export const MENU = [
     { key: "p", name: "pull requests", run: qs("pr-review", "prreview", "toggle") },
     { key: "c", name: "caffeine", run: qs("chauvenity", "caffeine", "toggle") },
     { key: "a", name: "light / dark", run: qs("chauvenity", "appearance", "toggle") },
+    { key: "e", name: "power profile", children: [
+        { key: "s", name: "power saver", run: powerProfile("power-saver") },
+        { key: "b", name: "balanced", run: powerProfile("balanced") },
+        { key: "p", name: "performance", run: powerProfile("performance") },
+    ] },
     { key: "w", name: "walkpad", children: [
         { key: "w", name: "panel", run: qs("chauvenity", "bar", "toggle", "walkpad") },
         { key: "f", name: "finish the walk", run: qs("chauvenity", "walkpad", "finish") },
