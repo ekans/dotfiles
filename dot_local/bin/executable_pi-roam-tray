@@ -1,0 +1,331 @@
+#!/usr/bin/python3
+"""Starts Pi Roam, opens it in the browser and shows a tray icon for it.
+
+Launching it again only opens Pi Roam: one tray runs at a time. Arguments (--pi <name>, --dir <path>) are handed to
+every pi-roam command, to drive another Pi than the default one.
+
+Pi Roam runs with SHELL=fish, so its terminals open in fish while the account's login shell stays bash. It is started
+from the session's environment (none of the terminal's or project's this was launched in) through bash's and then
+fish's startup files, so it has the PATH and tokens a new terminal has, and in a systemd scope of its own, so it
+outlives this tray.
+
+The tray item is a StatusNotifierItem with a com.canonical.dbusmenu menu, published here: GTK 4 has no tray API,
+libayatana-appindicator is deprecated, and Fedora doesn't package its GLib successor.
+"""
+
+import hashlib
+import re
+import socket
+import sys
+import uuid
+
+import gi
+
+gi.require_version("Dbusmenu", "0.4")
+gi.require_version("Gtk", "4.0")
+from gi.repository import Dbusmenu, Gio, GLib, Gtk
+
+PI_ARGS = sys.argv[1:]
+APP_ID = "dev.ducatore.PiRoam" + ("" if not PI_ARGS else ".x" + hashlib.sha1("\0".join(PI_ARGS).encode()).hexdigest()[:8])
+POLL_SECONDS = 5
+SHELL = "/usr/bin/fish"
+IN_LOGIN_ENV = f'SHELL={SHELL} exec {SHELL} -lic "exec pi-roam \\$argv" -- "$@"'
+
+ITEM_PATH = "/StatusNotifierItem"
+MENU_PATH = "/MenuBar"
+WATCHER = "org.kde.StatusNotifierWatcher"
+ITEM_XML = """<node><interface name="org.kde.StatusNotifierItem">
+<method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+<method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+<method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+<method name="Scroll"><arg type="i" direction="in"/><arg type="s" direction="in"/></method>
+<property name="Category" type="s" access="read"/><property name="Id" type="s" access="read"/>
+<property name="Title" type="s" access="read"/><property name="Status" type="s" access="read"/>
+<property name="IconName" type="s" access="read"/><property name="IconPixmap" type="a(iiay)" access="read"/>
+<property name="ToolTip" type="(sa(iiay)ss)" access="read"/><property name="ItemIsMenu" type="b" access="read"/>
+<property name="Menu" type="o" access="read"/>
+<signal name="NewIcon"/><signal name="NewToolTip"/>
+</interface></node>"""
+
+# Pi's mark on its 4x4 grid (the page's favicon.svg): r red, b blue, y yellow.
+MARK = ("rrr.", "b.r.", "bb.y", "b..y")
+COLORS = {"r": (228, 138, 122), "b": (79, 142, 179), "y": (234, 182, 93)}
+STOPPED = (128, 128, 128)
+
+
+def pixmap(size, running):
+    """The mark as the ARGB pixels a tray item publishes; gray when Pi Roam is stopped."""
+    cell = size // 4
+    pixels = bytearray()
+    for row in MARK:
+        line = bytearray()
+        for mark in row:
+            pixel = (0, 0, 0, 0) if mark == "." else (255, *(COLORS[mark] if running else STOPPED))
+            line += bytes(pixel) * cell
+        pixels += line * cell
+    return (size, size, bytes(pixels))
+
+
+class Tray(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.running = False
+        self.busy = None  # what is under way ("Restarting…"), or None
+        self.port = 8799
+        self.settled = False  # whether `port` is the Pi's own, as its status said
+        self.bus = None
+        self.asking = False  # whether the Restart or Stop question is open
+        self.open_wanted = False  # whether to open the page once the command under way ends
+        self.environment = None
+
+    # Lifecycle
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        self.hold()
+        self.bus = self.get_dbus_connection()
+        self.environment = self.session_environment()
+        self.build_menu()
+        info = Gio.DBusNodeInfo.new_for_xml(ITEM_XML).interfaces[0]
+        self.bus.register_object_with_closures2(ITEM_PATH, info, self.on_call, self.on_property, None)
+        # Again whenever the bar, which serves the watcher, comes back.
+        Gio.bus_watch_name_on_connection(self.bus, WATCHER, Gio.BusNameWatcherFlags.NONE, self.register, None)
+        GLib.timeout_add_seconds(POLL_SECONDS, self.poll)
+
+    def do_activate(self):
+        """The launcher or a left click: Pi Roam started unless it runs, then its page."""
+        if self.busy:
+            self.open_wanted = True
+            return
+        if self.settled:
+            self.poll()
+            if self.running:
+                return self.open_page()
+        self.command("Starting…", ["start"], lambda _out: self.open_page())
+
+    def session_environment(self):
+        """The variables systemd starts this session's programs with; this process's own if it doesn't say."""
+        try:
+            return self.bus.call_sync(
+                "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.DBus.Properties", "Get",
+                GLib.Variant("(ss)", ("org.freedesktop.systemd1.Manager", "Environment")),
+                GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+        except GLib.Error:
+            return None
+
+    def register(self, bus, _name, _owner):
+        bus.call(WATCHER, "/StatusNotifierWatcher", WATCHER, "RegisterStatusNotifierItem",
+                 GLib.Variant("(s)", (bus.get_unique_name(),)), None, Gio.DBusCallFlags.NONE, -1, None, None)
+
+    # The tray item
+
+    def on_call(self, _bus, _sender, _path, _interface, method, _args, invocation):
+        invocation.return_value(None)
+        if method == "Activate":
+            self.do_activate()
+
+    def on_property(self, _bus, _sender, _path, _interface, name):
+        return {
+            "Category": lambda: GLib.Variant("s", "ApplicationStatus"),
+            "Id": lambda: GLib.Variant("s", "pi-roam"),
+            "Title": lambda: GLib.Variant("s", "Pi Roam"),
+            "Status": lambda: GLib.Variant("s", "Active"),
+            "IconName": lambda: GLib.Variant("s", ""),
+            "IconPixmap": lambda: GLib.Variant("a(iiay)", [pixmap(size, self.running) for size in (16, 32, 64)]),
+            "ToolTip": lambda: GLib.Variant("(sa(iiay)ss)", ("", [], "Pi Roam", self.status_text())),
+            "ItemIsMenu": lambda: GLib.Variant("b", False),
+            "Menu": lambda: GLib.Variant("o", MENU_PATH),
+        }[name]()
+
+    # The menu
+
+    def build_menu(self):
+        root = Dbusmenu.Menuitem.new()
+
+        def add(label, action=None):
+            item = Dbusmenu.Menuitem.new()
+            if label is None:
+                item.property_set("type", "separator")
+            else:
+                item.property_set("label", label)
+            if action:
+                item.connect("item-activated", lambda _item, _time: action())
+            root.child_append(item)
+            return item
+
+        self.status_item = add("")
+        self.status_item.property_set_bool("enabled", False)
+        add(None)
+        self.open_item = add("Open Pi Roam", self.open_page)
+        self.link_item = add("Open with New Sign-In Link", self.open_link)
+        add(None)
+        self.start_item = add("Start", lambda: self.command("Starting…", ["start"]))
+        self.restart_item = add("Restart…", lambda: self.confirm("Restart", "Restarting…", "restart"))
+        self.stop_item = add("Stop…", lambda: self.confirm("Stop", "Stopping…", "stop"))
+        self.apply_item = add("Apply Plugin Changes", lambda: self.command(
+            "Applying plugin changes…", ["apply"], lambda out: self.notify("Plugin changes", out)))
+        add(None)
+        add("Show Log", self.show_log)
+        add("Open Config Folder", self.show_config)
+        add(None)
+        add("Quit Tray (Pi Roam Keeps Running)", self.quit)
+
+        self.menu = Dbusmenu.Server.new(MENU_PATH)
+        self.menu.set_root(root)
+        self.refresh()
+
+    def status_text(self):
+        return self.busy or (f"Running on port {self.port}" if self.running else "Stopped")
+
+    def refresh(self):
+        self.status_item.property_set("label", self.status_text())
+        idle = self.busy is None and not self.asking
+        for item in (self.open_item, self.link_item, self.restart_item, self.stop_item, self.apply_item):
+            item.property_set_bool("enabled", idle and self.running)
+        self.start_item.property_set_bool("enabled", idle and not self.running)
+        for signal in ("NewIcon", "NewToolTip"):
+            self.bus.emit_signal(None, ITEM_PATH, "org.kde.StatusNotifierItem", signal, None)
+
+    def poll(self):
+        """Sees a start or stop made elsewhere (a terminal, the Plugins page): whether its port answers."""
+        if not self.busy:
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.5).close()
+                running = True
+            except OSError:
+                running = False
+            if running != self.running:
+                self.running = running
+                self.refresh()
+        return GLib.SOURCE_CONTINUE
+
+    # Commands
+
+    def pi_roam(self, args, done):
+        """Runs `pi-roam args`; `done(ok, output)` on its end."""
+        launcher = Gio.SubprocessLauncher.new(
+            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
+        launcher.set_cwd(GLib.get_home_dir())
+        if self.environment:
+            launcher.set_environ(self.environment)
+        # Named as systemd's docs/DESKTOP_ENVIRONMENTS.md has it for applications.
+        unit = f"app-{APP_ID}-{uuid.uuid4().hex}.scope"
+        argv = ["setsid", "systemd-run", "--user", "--scope", "--slice=app.slice", f"--unit={unit}",
+                "--description=Pi Roam", "--collect", "--quiet", "--",
+                "bash", "-lc", IN_LOGIN_ENV, "pi-roam", *args, *PI_ARGS]
+
+        def ended(process, result):
+            try:
+                _, output, _ = process.communicate_utf8_finish(result)
+            except GLib.Error as error:
+                return done(False, error.message)
+            done(process.get_if_exited() and process.get_exit_status() == 0, output or "")
+
+        try:
+            launcher.spawnv(argv).communicate_utf8_async(None, None, ended)
+        except GLib.Error as error:
+            done(False, error.message)
+
+    def command(self, busy, args, then=None):
+        """Runs a command shown as `busy`, reads the state it left, then calls `then` with its output if it worked."""
+        if self.busy:
+            return
+        self.busy = busy
+        self.refresh()
+
+        def ended(ok, output):
+            def settled(running, status):
+                self.running = running
+                port = re.search(r"^\s*port\s+(\d+)", status, re.MULTILINE)
+                if port:
+                    self.port = int(port[1])
+                    self.settled = True
+                self.busy = None
+                self.refresh()
+                if not ok:
+                    self.notify(f"pi-roam {args[0]} failed", output)
+                elif then:
+                    then(output)
+                if self.open_wanted and running:
+                    self.open_page()
+                self.open_wanted = False
+
+            self.pi_roam(["status"], settled)
+
+        self.pi_roam(args, ended)
+
+    def confirm(self, verb, busy, name):
+        """Asks before a command that interrupts the agents."""
+        if self.asking or self.busy:
+            return
+        dialog = Gtk.AlertDialog(message=f"{verb} Pi Roam?", detail="Agents that are working will be interrupted.",
+                                 buttons=["Cancel", verb], cancel_button=0, default_button=0)
+
+        def answered(dialog, result):
+            try:
+                chosen = dialog.choose_finish(result)
+            except GLib.Error:  # dismissed
+                chosen = 0
+            self.asking = False
+            self.refresh()
+            if chosen == 1:
+                self.command(busy, [name])
+
+        self.asking = True
+        self.refresh()
+        dialog.choose(None, None, answered)
+
+    def spawn(self, *argv):
+        """Starts a program of the desktop's; says so when it can't."""
+        try:
+            Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE)
+        except GLib.Error as error:
+            self.notify(f"Could not start {argv[0]}", error.message)
+
+    def open_uri(self, uri):
+        self.spawn("xdg-open", uri)
+
+    def open_page(self):
+        self.open_uri(f"http://127.0.0.1:{self.port}/")
+
+    def open_link(self):
+        """For a browser that isn't signed in: a link that works once, for 10 minutes."""
+        def made(output):
+            link = re.search(r"http://\S+/sign-in/\S+", output)
+            if link:
+                self.open_uri(link[0])
+            else:
+                self.notify("No sign-in link", output)
+
+        self.command("Making a sign-in link…", ["login", "--link"], made)
+
+    def with_path(self, kind, then):
+        def told(_ok, output):
+            path = re.search(rf"^{kind}\s+(/.*)$", output, re.MULTILINE)
+            if path:
+                then(path[1])
+            else:
+                self.notify("pi-roam paths failed", output)
+
+        self.pi_roam(["paths"], told)
+
+    def show_log(self):
+        self.with_path("log", lambda path: self.spawn(
+            "ghostty", "--title=Pi Roam log", "-e", "tail", "-n", "200", "-F", path))
+
+    def show_config(self):
+        self.with_path("config", self.open_uri)
+
+    def notify(self, title, body):
+        # A sign-in link is a credential: never in a notification, which the bar keeps.
+        body = re.sub(r"/sign-in/\S+", "/sign-in/…", body).strip()[-500:]
+        try:
+            Gio.Subprocess.new(["notify-send", "--app-name=Pi Roam", "--icon=pi-roam", "--", title, body],
+                               Gio.SubprocessFlags.NONE)
+        except GLib.Error as error:
+            print(f"{title}: {body} ({error.message})", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    GLib.set_prgname(APP_ID)  # the dialogs' app_id, by which the desktop finds the launcher's icon
+    sys.exit(Tray().run([]))
